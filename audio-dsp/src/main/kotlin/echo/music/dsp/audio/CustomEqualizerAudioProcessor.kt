@@ -17,8 +17,8 @@ import java.nio.ByteOrder
 import kotlin.math.pow
 
 /**
- * The parametric EQ: biquads in double precision, a new design cross-faded in over 30 ms (no click
- * on a preset change) and a peak limiter after it (a boost never clips).
+ * The parametric EQ: biquads in double precision with a 30 ms cross-fade on preset changes,
+ * and the peak limiter removed.
  */
 @UnstableApi
 class CustomEqualizerAudioProcessor : AudioProcessor {
@@ -41,12 +41,10 @@ class CustomEqualizerAudioProcessor : AudioProcessor {
     private var work = DoubleArray(0)
     private var fadeWork = DoubleArray(0)
     private var pcm = ShortArray(0)
-    private val limiter = PeakLimiter()
 
     private var buffer: ByteBuffer = EMPTY_BUFFER
     private var outputBuffer: ByteBuffer = EMPTY_BUFFER
     private var inputEnded = false
-    private var tailPending = false
 
     fun applyProfile(parametricEQ: ParametricEQ) {
         design = parametricEQ
@@ -73,18 +71,16 @@ class CustomEqualizerAudioProcessor : AudioProcessor {
 
     override fun queueInput(inputBuffer: ByteBuffer) {
         val bytes = inputBuffer.remaining()
-        if (bytes == 0) {
-            if (tailPending) drainTail()
-            return
-        }
+        if (bytes == 0) return
         if (channels == 0) {
             inputBuffer.position(inputBuffer.limit())
             return
         }
         syncDesign()
-        if (bank == null && !fading && limiter.isResting) {
-            limiter.delayPcm(inputBuffer, replaceOutputBuffer(bytes))
-            outputBuffer.flip()
+        if (bank == null && !fading) {
+            val out = replaceOutputBuffer(bytes)
+            out.put(inputBuffer)
+            out.flip()
             return
         }
         val frames = bytes / (2 * channels)
@@ -106,27 +102,11 @@ class CustomEqualizerAudioProcessor : AudioProcessor {
         }
         bank?.process(work, frames)
         if (fading) mixFade(frames)
-        limiter.process(work, frames)
 
         for (i in 0 until count) pcm[i] = toPcm(work[i])
         out.asShortBuffer().put(pcm, 0, count)
         out.position(out.position() + count * 2)
         out.flip()
-    }
-
-    private fun drainTail() {
-        val frames = limiter.latencyFrames
-        val bytes = frames * channels * 2
-        val out = replaceOutputBuffer(bytes)
-        val count = frames * channels
-        ensureWork(count)
-        work.fill(0.0)
-        limiter.process(work, frames)
-        for (i in 0 until count) pcm[i] = toPcm(work[i])
-        out.asShortBuffer().put(pcm, 0, count)
-        out.position(out.position() + count * 2)
-        out.flip()
-        tailPending = false
     }
 
     private fun mixFade(frames: Int) {
@@ -186,9 +166,7 @@ class CustomEqualizerAudioProcessor : AudioProcessor {
     }
 
     override fun queueEndOfStream() {
-        if (inputEnded) return
         inputEnded = true
-        tailPending = limiter.latencyFrames > 0
     }
 
     override fun getOutput(): ByteBuffer {
@@ -197,13 +175,12 @@ class CustomEqualizerAudioProcessor : AudioProcessor {
         return out
     }
 
-    override fun isEnded(): Boolean = inputEnded && outputBuffer === EMPTY_BUFFER && !tailPending
+    override fun isEnded(): Boolean = inputEnded && outputBuffer === EMPTY_BUFFER
 
     @Deprecated("Deprecated in Java")
     override fun flush() {
         outputBuffer = EMPTY_BUFFER
         inputEnded = false
-        tailPending = false
         val format = pendingFormat
         if (format != AudioProcessor.AudioFormat.NOT_SET &&
             (format.sampleRate != sampleRate || format.channelCount != channels)
@@ -212,10 +189,8 @@ class CustomEqualizerAudioProcessor : AudioProcessor {
             channels = format.channelCount
             bank = null
             builtVersion = -1
-            limiter.configure(sampleRate, channels)
         }
         bank?.reset()
-        limiter.reset()
         fading = false
         fadingFrom = null
         if (bank == null) snapNextDesign = true
@@ -309,4 +284,3 @@ internal fun toPcm(sample: Double): Short =
 
 internal fun toPcm(sample: Float): Short =
     Math.round(sample * 32768f).coerceIn(-32768, 32767).toShort()
-
